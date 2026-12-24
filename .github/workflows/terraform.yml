@@ -1,0 +1,60 @@
+
+name: Project 03 - Terraform AWS Automation
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: project03-terraform
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Terraform Format, Validate and Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      TF_IN_AUTOMATION: true
+      AWS_REGION: ap-south-1
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::780603797603:role/project03-github-plan-role
+          aws-region: ap-south-1
+          role-session-name: GitHubActions-Terraform-Plan
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Terraform format check
+        run: terraform fmt -check -recursive
+
+      - name: Terraform initialization
+        run: terraform init -input=false -lockfile=readonly
+
+      - name: Terraform validation
+        run: terraform validate -no-color
+
+      - name: Terraform plan
+        run: terraform plan -input=false -no-color -out=project03.tfplan
+
+      - name: Display Terraform plan
+        run: terraform show -no-color project03.tfplan
