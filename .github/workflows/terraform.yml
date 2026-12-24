@@ -24,6 +24,7 @@ jobs:
     env:
       TF_IN_AUTOMATION: true
       AWS_REGION: ap-south-1
+      TF_VAR_ami_id: ${{ vars.TF_VAR_AMI_ID }}
 
     steps:
       - name: Checkout repository
@@ -44,6 +45,13 @@ jobs:
       - name: Verify AWS identity
         run: aws sts get-caller-identity
 
+      - name: Verify required AMI variable
+        run: |
+          test -n "$TF_VAR_ami_id" || {
+            echo "::error::TF_VAR_ami_id repository variable is missing."
+            exit 1
+          }
+
       - name: Terraform format check
         run: terraform fmt -check -recursive
 
@@ -54,7 +62,197 @@ jobs:
         run: terraform validate -no-color
 
       - name: Terraform plan
-        run: terraform plan -input=false -no-color -out=project03.tfplan
+        run: |
+          terraform plan \
+            -input=false \
+            -no-color \
+            -out=project03.tfplan \
+            > /dev/null
 
-      - name: Display Terraform plan
-        run: terraform show -no-color project03.tfplan
+      - name: Encrypt Terraform plan
+        env:
+          TF_PLAN_PASSPHRASE: ${{ secrets.TF_PLAN_PASSPHRASE }}
+        run: |
+          test -n "$TF_PLAN_PASSPHRASE" || {
+            echo "::error::Terraform plan encryption secret is missing."
+            exit 1
+          }
+
+          printf '%s' "$TF_PLAN_PASSPHRASE" | gpg \
+            --batch \
+            --yes \
+            --pinentry-mode loopback \
+            --passphrase-fd 0 \
+            --symmetric \
+            --cipher-algo AES256 \
+            --output project03.tfplan.gpg \
+            project03.tfplan
+
+          rm -f project03.tfplan
+
+      - name: Upload encrypted Terraform plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: project03-encrypted-plan
+          path: project03.tfplan.gpg
+          if-no-files-found: error
+          retention-days: 1
+
+  apply:
+    name: Production Terraform Apply
+    needs: plan
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    environment:
+      name: production
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      TF_IN_AUTOMATION: true
+      AWS_REGION: ap-south-1
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+
+      - name: Download encrypted Terraform plan
+        uses: actions/download-artifact@v4
+        with:
+          name: project03-encrypted-plan
+          path: .
+
+      - name: Decrypt Terraform plan
+        env:
+          TF_PLAN_PASSPHRASE: ${{ secrets.TF_PLAN_PASSPHRASE }}
+        run: |
+          test -n "$TF_PLAN_PASSPHRASE" || {
+            echo "::error::Terraform plan decryption secret is missing."
+            exit 1
+          }
+
+          printf '%s' "$TF_PLAN_PASSPHRASE" | gpg \
+            --batch \
+            --yes \
+            --pinentry-mode loopback \
+            --passphrase-fd 0 \
+            --decrypt \
+            --output project03.tfplan \
+            project03.tfplan.gpg
+
+          rm -f project03.tfplan.gpg
+
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::780603797603:role/project03-github-apply-role
+          aws-region: ap-south-1
+          role-session-name: GitHubActions-Terraform-Apply
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Terraform initialization
+        run: terraform init -input=false -lockfile=readonly
+
+      - name: Apply the exact saved Terraform plan
+        run: terraform apply -input=false -no-color project03.tfplan
+
+      - name: Read Terraform deployment outputs
+        id: outputs
+        shell: bash
+        run: |
+          APPLICATION_URL="$(terraform output -raw application_url)"
+          INSTANCE_ID="$(terraform output -raw ec2_instance_id)"
+          ELASTIC_IP="$(terraform output -raw elastic_ip)"
+          VPC_ID="$(terraform output -raw vpc_id)"
+          APP_BUCKET="$(terraform output -raw application_s3_bucket_name)"
+
+          echo "application_url=$APPLICATION_URL" >> "$GITHUB_OUTPUT"
+          echo "instance_id=$INSTANCE_ID" >> "$GITHUB_OUTPUT"
+          echo "elastic_ip=$ELASTIC_IP" >> "$GITHUB_OUTPUT"
+          echo "vpc_id=$VPC_ID" >> "$GITHUB_OUTPUT"
+          echo "app_bucket=$APP_BUCKET" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Terraform Deployment Outputs"
+            echo "- VPC ID: $VPC_ID"
+            echo "- EC2 instance ID: $INSTANCE_ID"
+            echo "- Elastic IP: $ELASTIC_IP"
+            echo "- Application URL: $APPLICATION_URL"
+            echo "- Application S3 bucket: $APP_BUCKET"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate EC2 instance state
+        env:
+          INSTANCE_ID: ${{ steps.outputs.outputs.instance_id }}
+        run: |
+          STATE="$(aws ec2 describe-instances \
+            --instance-ids "$INSTANCE_ID" \
+            --query 'Reservations[0].Instances[0].State.Name' \
+            --output text)"
+
+          echo "EC2 instance state: $STATE"
+          test "$STATE" = "running"
+
+      - name: Validate application S3 bucket security
+        env:
+          APP_BUCKET: ${{ steps.outputs.outputs.app_bucket }}
+        run: |
+          VERSIONING="$(aws s3api get-bucket-versioning \
+            --bucket "$APP_BUCKET" \
+            --query 'Status' \
+            --output text)"
+
+          echo "S3 versioning: $VERSIONING"
+          test "$VERSIONING" = "Enabled"
+
+          ENCRYPTION="$(aws s3api get-bucket-encryption \
+            --bucket "$APP_BUCKET" \
+            --query 'ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm' \
+            --output text)"
+
+          echo "S3 encryption: $ENCRYPTION"
+          test "$ENCRYPTION" = "AES256"
+
+          aws s3api get-public-access-block \
+            --bucket "$APP_BUCKET" \
+            --query 'PublicAccessBlockConfiguration' \
+            --output json > /tmp/s3-public-access.json
+
+          jq -e '
+            .BlockPublicAcls == true and
+            .IgnorePublicAcls == true and
+            .BlockPublicPolicy == true and
+            .RestrictPublicBuckets == true
+          ' /tmp/s3-public-access.json
+
+      - name: Validate deployed web application
+        env:
+          APPLICATION_URL: ${{ steps.outputs.outputs.application_url }}
+        run: |
+          curl \
+            --fail \
+            --silent \
+            --show-error \
+            --retry 20 \
+            --retry-delay 15 \
+            --retry-connrefused \
+            --output /tmp/application-response.html \
+            --write-out 'HTTP status: %{http_code}\n' \
+            "$APPLICATION_URL"
+
+          echo "Application HTTP validation passed."
+
+      - name: Remove temporary Terraform plan
+        if: always()
+        run: rm -f project03.tfplan project03.tfplan.gpg
