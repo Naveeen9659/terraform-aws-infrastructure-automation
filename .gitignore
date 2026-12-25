@@ -32,3 +32,5 @@ terraform.rc
 # Operating system files
 .DS_Store
 Thumbs.db
+
+docs/evidence/10-github-actions/apply-policy-backup.json
