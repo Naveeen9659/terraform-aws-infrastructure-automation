@@ -115,7 +115,10 @@ jobs:
   apply:
     name: Production Terraform Apply
     needs: plan
-    if: false
+
+    # Apply only when manually triggered from GitHub Actions.
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
