@@ -58,6 +58,14 @@ jobs:
       - name: Terraform initialization
         run: terraform init -input=false -lockfile=readonly
 
+      - name: Inspect remote Terraform state
+        run: |
+          echo "Current workspace:"
+          terraform workspace show
+
+          echo "Resources in remote state:"
+          terraform state list
+
       - name: Terraform validation
         run: terraform validate -no-color
 
@@ -66,8 +74,14 @@ jobs:
           terraform plan \
             -input=false \
             -no-color \
-            -out=project03.tfplan \
-            > /dev/null
+            -out=project03.tfplan
+
+      - name: Inspect planned resource actions
+        run: |
+          terraform show -json project03.tfplan | jq -r '
+            .resource_changes[]
+            | "\(.address): \(.change.actions | join(","))"
+          '
 
       - name: Encrypt Terraform plan
         env:
@@ -101,7 +115,7 @@ jobs:
   apply:
     name: Production Terraform Apply
     needs: plan
-    if: github.ref == 'refs/heads/main'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -163,6 +177,14 @@ jobs:
 
       - name: Terraform initialization
         run: terraform init -input=false -lockfile=readonly
+
+      - name: Inspect remote Terraform state
+        run: |
+          echo "Current workspace:"
+          terraform workspace show
+
+          echo "Resources in remote state:"
+          terraform state list
 
       - name: Apply the exact saved Terraform plan
         run: terraform apply -input=false -no-color project03.tfplan
